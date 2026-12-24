@@ -16,6 +16,8 @@ class TopicDetailsViewModel(
     initialPage: Int,
 ) : ViewModel() {
 
+    var resumeChecked = false
+
     private val onlyPostId = route.postId?.takeIf { it.isNotEmpty() && !route.anonymousAuthorOnly }
     private val authorOnlyMode = route.authorId != null || route.anonymousAuthorOnly
 

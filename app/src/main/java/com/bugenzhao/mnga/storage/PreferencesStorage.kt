@@ -175,7 +175,7 @@ class PreferencesStorage(private val prefs: SharedPreferences) {
     val postRowDateTimeStrategyRaw = intPref("postRowDateTimeStrategy", 0)
     val topicDetailsWebApiStrategyRaw = intPref("topicDetailsWebApiStrategyNew", 1)
 
-    val resumeTopicFromRaw = stringPref("resumeTopicFrom", "none")
+    val resumeTopicFromRaw = stringPref("resumeTopicFrom", TopicResumeFrom.LAST.raw)
     val defaultTopicListOrder: TopicListOrder
         get() = TopicListOrder.fromRaw(defaultTopicListOrderRaw.value)
     val themeColor: ThemeColor

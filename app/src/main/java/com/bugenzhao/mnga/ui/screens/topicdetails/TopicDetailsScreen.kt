@@ -115,7 +115,6 @@ import com.bugenzhao.mnga.protos.service.SyncRequest
 import com.bugenzhao.mnga.protos.service.TopicDetailsRequest
 import com.bugenzhao.mnga.protos.service.TopicDetailsResponse
 import com.bugenzhao.mnga.protos.service.UpdateTopicProgressRequest
-import com.bugenzhao.mnga.storage.TopicResumeFrom
 import com.bugenzhao.mnga.ui.components.DateTimeText
 import com.bugenzhao.mnga.ui.components.hotAccentColor
 import com.bugenzhao.mnga.ui.components.toggleTopicFavor
@@ -131,6 +130,8 @@ import java.util.Date
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -172,29 +173,10 @@ fun TopicDetailsScreen(
         )
     }
 
-    // Resume reading progress (Plus feature `resumeProgress`).
     var floorToJump by remember(route) { mutableStateOf<Int?>(null) }
     var postIdToJump by remember(route) { mutableStateOf<PostId?>(null) }
-    val initialPage = remember(route) {
-        var page = route.startPage ?: 1
-        if (onlyPostId == null && route.startPage == null && !forceLocalMode) {
-            val resumeFrom = App.prefs.resumeTopicFrom
-            val initialFloor: Int? = when (resumeFrom) {
-                TopicResumeFrom.LAST ->
-                    topic.lastViewingFloor.takeIf { topic.hasLastViewingFloor() && it >= 3 }
-                        ?.plus(1)
-                TopicResumeFrom.HIGHEST ->
-                    topic.highestViewedFloor.takeIf { topic.hasHighestViewedFloor() && it >= 3 }
-                        ?.plus(1)
-                else -> null
-            }
-            if (initialFloor != null) {
-                floorToJump = initialFloor
-                page = (initialFloor + Constants.postPerPage) / Constants.postPerPage
-            }
-        }
-        page
-    }
+    val initialPage = route.startPage ?: 1
+    val trackProgress = onlyPostId == null && !authorOnlyMode && !forceLocalMode && !mock
 
     // Data source over `topicDetails`, held by the entry-scoped ViewModel so
     // the loaded floors survive pop-backs (composition is disposed, ViewModel
@@ -213,7 +195,7 @@ fun TopicDetailsScreen(
         }
     }
     val viewingImage = remember(route) { ViewingImageModel() }
-    val currentViewingFloor = remember(route) { CurrentViewingFloor() }
+    var viewing by remember(route) { mutableStateOf<ReadingPosition?>(null) }
 
     // Posting flows (reply / quote / comment / edit / report) are performed by
     // the global editor controller, whose sheet the root hosts.
@@ -393,6 +375,31 @@ fun TopicDetailsScreen(
     // After a refresh (incl. page jumps), scroll to the pending target.
     LaunchedEffect(state.lastRefreshTime) {
         if (state.lastRefreshTime == null) return@LaunchedEffect
+        // The route only carries an id. History arrives with the first response.
+        if (!topicDetailsVM.resumeChecked && response != null) {
+            topicDetailsVM.resumeChecked = true
+            if (trackProgress && route.startPage == null && floorToJump == null && postIdToJump == null) {
+                val saved = response.topic
+                val target = resumeFloor(
+                    App.prefs.resumeTopicFrom, saved.lastViewingFloor,
+                    saved.highestViewedFloor, saved.repliesNum,
+                )
+                if (target != null) {
+                    floorToJump = target
+                    val page = target / Constants.postPerPage + 1
+                    if (page > 1) {
+                        dataSource.state.first { !it.isLoading }
+                        if (floorToJump != target) return@LaunchedEffect
+                        val previousRefresh = dataSource.state.value.lastRefreshTime
+                        dataSource.refresh(fromPage = page).join()
+                        // A successful refresh restarts this effect with the target page.
+                        if (dataSource.state.value.lastRefreshTime != previousRefresh) return@LaunchedEffect
+                        floorToJump = null
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        }
         val floor = floorToJump
         val pid = postIdToJump
         if (floor == null && pid == null) return@LaunchedEffect
@@ -403,7 +410,10 @@ fun TopicDetailsScreen(
         } else {
             delay(500)
             when {
-                floor != null -> action.scrollToFloor.value = floor
+                floor != null -> {
+                    val index = currentRows.indexOfFirst { (it.floor ?: -1) >= floor }
+                    if (index >= 0) listState.scrollToItem(index)
+                }
                 pid != null -> action.scrollToPid.value = pid.pid
             }
         }
@@ -503,10 +513,24 @@ fun TopicDetailsScreen(
         }
     }
 
-    // Sync reading progress when leaving the screen.
-    DisposableEffect(route) {
-        onDispose {
-            syncTopicProgress(topic, currentViewingFloor)
+    // Composed rows include prefetch and are disposed before navigation finishes.
+    // Retain the last real viewport even when the list becomes empty.
+    if (trackProgress) {
+        LaunchedEffect(listState, visibleFirst != null, state.lastRefreshTime) {
+            if (state.lastRefreshTime == null) return@LaunchedEffect
+            snapshotFlow {
+                if (floorToJump != null || postIdToJump != null) null
+                else viewportPosition(listState.layoutInfo.visibleItemsInfo.map { it.key }, visibleFirst != null)
+            }.collectLatest { position ->
+                if (position == null) return@collectLatest
+                val progress = position.after(viewing)
+                viewing = progress
+                delay(750)
+                syncTopicProgress(topic, progress)
+            }
+        }
+        DisposableEffect(route) {
+            onDispose { viewing?.let { syncTopicProgress(topic, it) } }
         }
     }
 
@@ -966,7 +990,6 @@ fun TopicDetailsScreen(
                                 scrollToPid = scrollToPid,
                                 locateFloor = childLocateFloor,
                                 dataSource = dataSource,
-                                currentViewingFloor = currentViewingFloor,
                                 onPostAction = onPostAction,
                                 onLoadNewReplies = {
                                     dataSource.reloadLastPage(evenIfNotLoaded = true) {
@@ -1030,7 +1053,7 @@ fun TopicDetailsScreen(
         TopicJumpSelector(
             maxFloor = maxFloor,
             mode = jumpSelectorMode,
-            initialFloor = currentViewingFloor.currentLowest ?: 0,
+            initialFloor = viewing?.current ?: 0,
             onModeChange = { jumpSelectorMode = it },
             onDismiss = { showJumpSelector = false },
             onJump = { floor, page ->
@@ -1077,24 +1100,6 @@ private fun navigateAuthorOnly(action: TopicDetailsActionModel, post: Post) {
         } else {
             TopicDetailsActionModel.AuthorOnly.ByUID(post.authorId)
         }
-}
-
-/** Tracks the floors currently visible on screen. */
-class CurrentViewingFloor {
-    private val floors = mutableSetOf<Int>()
-    var highestSeen: Int? = null
-        private set
-
-    val currentLowest: Int? get() = floors.minOrNull()
-
-    fun appear(floor: Int) {
-        floors.add(floor)
-    }
-
-    fun disappear(floor: Int) {
-        floors.remove(floor)
-        highestSeen = maxOf(highestSeen ?: 0, floor)
-    }
 }
 
 /** Top-of-list indicator shown while auto-loading the previous page. */
@@ -1260,13 +1265,15 @@ internal fun buildTopicDetailsDataSource(
     )
 
 /** Fire-and-forget reading-progress sync, run off the main thread. */
-private fun syncTopicProgress(topic: Topic, viewing: CurrentViewingFloor) {
+private val progressDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+private fun syncTopicProgress(topic: Topic, viewing: ReadingPosition) {
     if (topic.id.isEmpty() || topic.id.startsWith("mnga_")) return
-    val seen = viewing.highestSeen ?: 0
+    val seen = viewing.highest
     val highest = maxOf(if (topic.hasHighestViewedFloor()) topic.highestViewedFloor else 0, seen)
-    val current = viewing.currentLowest ?: 0
+    val current = viewing.current
     appScope.launch {
-        withContext(Dispatchers.IO) {
+        withContext(progressDispatcher) {
             runCatching {
                 logicCall(
                     SyncRequest.newBuilder()
@@ -1311,7 +1318,6 @@ private fun TopicDetailsRow(
     scrollToPid: String?,
     locateFloor: ((Post) -> Unit)?,
     dataSource: com.bugenzhao.mnga.model.PagingDataSource<TopicDetailsResponse, Post>,
-    currentViewingFloor: CurrentViewingFloor,
     onPostAction: ((action: String, post: Post) -> Unit)?,
     onLoadNewReplies: () -> Unit,
 ) {
@@ -1382,7 +1388,6 @@ private fun TopicDetailsRow(
             scrollToPid = scrollToPid,
             locateFloor = locateFloor,
             dataSource = dataSource,
-            currentViewingFloor = currentViewingFloor,
             onPostAction = onPostAction,
         )
 
@@ -1522,14 +1527,8 @@ private fun ReplyRow(
     scrollToPid: String?,
     locateFloor: ((Post) -> Unit)?,
     dataSource: com.bugenzhao.mnga.model.PagingDataSource<TopicDetailsResponse, Post>,
-    currentViewingFloor: CurrentViewingFloor,
     onPostAction: ((action: String, post: Post) -> Unit)?,
 ) {
-    // Track the viewing floor while this row is composed.
-    DisposableEffect(post.id) {
-        currentViewingFloor.appear(post.floor)
-        onDispose { currentViewingFloor.disappear(post.floor) }
-    }
     // Prefetch near the end of the list.
     DisposableEffect(post.id, index) {
         dataSource.loadMoreIfNeeded(index)
