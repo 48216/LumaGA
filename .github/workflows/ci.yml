@@ -1,9 +1,13 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 # Cancel superseded runs on the same branch/PR.
 concurrency:
@@ -12,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build release APK
+    name: Test and build APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,35 +41,38 @@ jobs:
       # the APK build itself needs no NDK / Rust toolchain on CI. Building it
       # from rust/ is covered by rust.yml.
       #
-      # Signing: the release keystore/passwords live in repo secrets (push
-      # builds only; PRs from forks have no secret access and stay unsigned,
-      # which is fine for a build-check).
-      - name: Inject release signing (push builds only)
-        if: github.event_name == 'push'
+      # Forks without release credentials use the project debug keystore.
+      - name: Select signing and build variant
+        id: variant
         env:
           KEYSTORE_B64: ${{ secrets.LUMA_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.LUMA_STORE_PASSWORD }}
           KEY_PASS: ${{ secrets.LUMA_KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
-          cat > app/release-keystore.properties <<EOF
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$KEYSTORE_B64" && -n "$STORE_PASS" && -n "$KEY_PASS" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > app/release.keystore
+            cat > app/release-keystore.properties <<EOF
           storeFile=release.keystore
           storePassword=$STORE_PASS
           keyAlias=luma
           keyPassword=$KEY_PASS
           EOF
+            echo "type=release" >> "$GITHUB_OUTPUT"
+            echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
+          else
+            echo "type=debug" >> "$GITHUB_OUTPUT"
+            echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run local unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
-      - name: Build
-        run: ./gradlew assembleRelease --stacktrace
+      - name: Build APK
+        run: ./gradlew :app:${{ steps.variant.outputs.task }} --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-release
-          # Push builds upload the signed APK; PR builds (no secrets) produce
-          # the unsigned one. Match either.
-          path: app/build/outputs/apk/release/*.apk
+          name: LumaGA-${{ steps.variant.outputs.type }}-${{ github.run_number }}
+          path: app/build/outputs/apk/${{ steps.variant.outputs.type }}/*.apk
           if-no-files-found: error
